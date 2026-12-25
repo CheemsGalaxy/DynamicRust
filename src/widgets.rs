@@ -442,7 +442,6 @@ fn start_weather_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> WeatherC
 
     let _ = std::thread::Builder::new()
         .name("weather-service".to_string())
-        .stack_size(256 * 1024)
         .spawn(move || {
             let mut http = WinHttpClient::new();
             while let Ok(mut city) = rx.recv() {

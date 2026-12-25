@@ -555,7 +555,6 @@ fn start_search_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> MusicSear
 
     let _ = std::thread::Builder::new()
         .name("music-search".to_string())
-        .stack_size(384 * 1024)
         .spawn(move || {
             let mut http: Option<WinHttpClient> = None;
             while let Ok(mut req) = rx.recv() {

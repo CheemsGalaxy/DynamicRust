@@ -850,7 +850,11 @@ pub fn parse_lrc_with_duration(lrc: &str, song_secs: Option<f64>) -> Vec<LyricLi
         }
         for line in split_inline_lrc_segments(trimmed_raw) {
             // Check [offset:±ms] (case-insensitive)
-            if line.len() > 8 && line[..8].eq_ignore_ascii_case("[offset:") {
+            if line
+                .as_bytes()
+                .get(..8)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"[offset:"))
+            {
                 let rest = &line[8..];
                 if let Some(end) = rest.find(']') {
                     if let Ok(ms) = rest[..end].trim().parse::<f64>() {
@@ -3585,7 +3589,6 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
 
     let _ = std::thread::Builder::new()
         .name("lyrics-service".to_string())
-        .stack_size(384 * 1024)
         .spawn(move || {
             let mut cache: HashMap<String, (Vec<LyricLine>, Option<f64>)> =
                 HashMap::with_capacity(16);
@@ -4481,5 +4484,13 @@ mod tests {
             210.0,
             190.0
         ));
+    }
+
+    #[test]
+    fn parse_lrc_ignores_non_timestamped_utf8_lines_without_panicking() {
+        let lrc = "Tình yêu là giấc mơ\nNgười ấy đã đi xa\n[00:05.00]Câu hát thật";
+        let lines = parse_lrc_with_duration(lrc, Some(180.0));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Câu hát thật");
     }
 }

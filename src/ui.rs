@@ -59,10 +59,64 @@ pub struct NotifEntry {
 pub enum ExpandedPanel {
     Media,
     ControlCenter,
+    Mixer,
     Widgets,
     Focus,
     Shelf,
     Perf,
+}
+
+const ALL_EXPANDED_PANELS: [ExpandedPanel; 7] = [
+    ExpandedPanel::Media,
+    ExpandedPanel::ControlCenter,
+    ExpandedPanel::Mixer,
+    ExpandedPanel::Widgets,
+    ExpandedPanel::Focus,
+    ExpandedPanel::Shelf,
+    ExpandedPanel::Perf,
+];
+
+impl ExpandedPanel {
+    fn id(self) -> &'static str {
+        match self {
+            ExpandedPanel::Media => "media",
+            ExpandedPanel::ControlCenter => "control_center",
+            ExpandedPanel::Mixer => "mixer",
+            ExpandedPanel::Widgets => "widgets",
+            ExpandedPanel::Focus => "focus",
+            ExpandedPanel::Shelf => "shelf",
+            ExpandedPanel::Perf => "perf",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "media" => Some(ExpandedPanel::Media),
+            "control_center" => Some(ExpandedPanel::ControlCenter),
+            "mixer" => Some(ExpandedPanel::Mixer),
+            "widgets" => Some(ExpandedPanel::Widgets),
+            "focus" => Some(ExpandedPanel::Focus),
+            "shelf" => Some(ExpandedPanel::Shelf),
+            "perf" => Some(ExpandedPanel::Perf),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PageRailMode {
+    Pending,
+    Scrub,
+    Reorder,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PageRailDrag {
+    panel: ExpandedPanel,
+    start_y: f32,
+    pressed_at: Instant,
+    mode: PageRailMode,
+    reordered: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,6 +154,8 @@ pub enum SliderId {
     Seek,
     Volume,
     Brightness,
+    MixerMaster,
+    MixerSession(usize),
     AnimSpeed,
     LyricsTransSpeed,
     LyricsExpandedFontScale,
@@ -175,7 +231,8 @@ pub enum WidgetAction {
     ToggleLockPosition,
     SelectExpandedPanel(ExpandedPanel),
     ToggleControlCenterPanel,
-    ToggleControlCenterEnabled,
+    ToggleExpandedTab(ExpandedPanel),
+    MixerToggleMute(usize),
     CcToggleWifi,
     CcToggleBluetooth,
     CcTogglePowerSaver,
@@ -289,6 +346,9 @@ pub enum UiEffect {
     },
     RefreshWeather { force: bool },
     RefreshControlCenter,
+    RefreshAudioSessions,
+    SetSessionVolume { id: String, volume: u8 },
+    SetSessionMute { id: String, muted: bool },
     SetBrightness(u8),
     ToggleWifi,
     ToggleBluetooth,
@@ -498,6 +558,16 @@ pub struct UiState {
     cc_last_refresh: Option<Instant>,
     cc_brightness_hold_until: Option<Instant>,
     cc_brightness_last_sent: Option<Instant>,
+    pub mixer_sessions: Vec<crate::audio::AudioSessionInfo>,
+    pub mixer_scroll_y: f32,
+    pub mixer_max_scroll: f32,
+    mixer_list_rect: RectF,
+    mixer_edge_hit_at: Option<Instant>,
+    mixer_last_refresh: Option<Instant>,
+    mixer_last_sent: Option<Instant>,
+    mixer_hold_until: Option<Instant>,
+    page_rail_drag: Option<PageRailDrag>,
+    page_rail_bounds: Option<(f32, f32, usize)>,
     pub cal_year: i32,
     pub cal_month: u32,
     pub cal_selected: Option<(i32, u32, u32)>,
@@ -687,6 +757,21 @@ impl UiState {
             cc_last_refresh: None,
             cc_brightness_hold_until: None,
             cc_brightness_last_sent: None,
+            mixer_sessions: Vec::new(),
+            mixer_scroll_y: 0.0,
+            mixer_max_scroll: 0.0,
+            mixer_list_rect: RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            },
+            mixer_edge_hit_at: None,
+            mixer_last_refresh: None,
+            mixer_last_sent: None,
+            mixer_hold_until: None,
+            page_rail_drag: None,
+            page_rail_bounds: None,
             cal_year: today.year,
             cal_month: today.month,
             cal_selected: None,
@@ -952,6 +1037,10 @@ impl UiState {
 
     pub fn on_system_hud(&mut self, kind: SystemHudKind) {
         if !self.config.show_system_huds && !matches!(kind, SystemHudKind::FocusComplete) {
+            return;
+        }
+        // skip queuing brightness HUD while expanded so collapsing never flashes a stale bar
+        if self.expanded && matches!(kind, SystemHudKind::Brightness(_)) {
             return;
         }
         let dur_ms = match kind {
@@ -1338,38 +1427,123 @@ impl UiState {
         self.dirty = true;
     }
 
-    pub fn on_control_center_update(&mut self, mut state: crate::control_center::ControlCenterState) {
-        let hold_bright = matches!(self.active_slider, Some((SliderId::Brightness, ..)))
+    pub fn is_brightness_slider_active(&self) -> bool {
+        matches!(self.active_slider, Some((SliderId::Brightness, ..)))
             || self
                 .cc_brightness_hold_until
                 .map(|t| Instant::now() < t)
-                .unwrap_or(false);
-        if hold_bright {
+                .unwrap_or(false)
+    }
+
+    pub fn on_control_center_update(&mut self, mut state: crate::control_center::ControlCenterState) {
+        if self.is_brightness_slider_active() {
             state.brightness = self.control_center.brightness;
         }
         self.control_center = state;
         self.dirty = true;
     }
 
-    fn expanded_panels(&self) -> Vec<ExpandedPanel> {
-        if self.config.show_control_center {
-            vec![
-                ExpandedPanel::Media,
-                ExpandedPanel::ControlCenter,
-                ExpandedPanel::Widgets,
-                ExpandedPanel::Focus,
-                ExpandedPanel::Shelf,
-                ExpandedPanel::Perf,
-            ]
-        } else {
-            vec![
-                ExpandedPanel::Media,
-                ExpandedPanel::Widgets,
-                ExpandedPanel::Focus,
-                ExpandedPanel::Shelf,
-                ExpandedPanel::Perf,
-            ]
+    pub fn on_audio_sessions_update(&mut self, mut sessions: Vec<crate::audio::AudioSessionInfo>) {
+        let hold = matches!(self.active_slider, Some((SliderId::MixerSession(_), ..)))
+            || self
+                .mixer_hold_until
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false);
+        if hold {
+            for next in &mut sessions {
+                if let Some(prev) = self.mixer_sessions.iter().find(|s| s.id == next.id) {
+                    next.volume = prev.volume;
+                    next.muted = prev.muted;
+                }
+            }
         }
+        self.mixer_sessions = sessions;
+        self.dirty = true;
+    }
+
+    fn is_tab_enabled(&self, panel: ExpandedPanel) -> bool {
+        match panel {
+            ExpandedPanel::Media => self.config.show_tab_media,
+            ExpandedPanel::ControlCenter => self.config.show_control_center,
+            ExpandedPanel::Mixer => self.config.show_tab_mixer,
+            ExpandedPanel::Widgets => self.config.show_tab_widgets,
+            ExpandedPanel::Focus => self.config.show_tab_focus,
+            ExpandedPanel::Shelf => self.config.show_tab_shelf,
+            ExpandedPanel::Perf => self.config.show_tab_perf,
+        }
+    }
+
+    fn set_tab_enabled(&mut self, panel: ExpandedPanel, enabled: bool) {
+        match panel {
+            ExpandedPanel::Media => self.config.show_tab_media = enabled,
+            ExpandedPanel::ControlCenter => self.config.show_control_center = enabled,
+            ExpandedPanel::Mixer => self.config.show_tab_mixer = enabled,
+            ExpandedPanel::Widgets => self.config.show_tab_widgets = enabled,
+            ExpandedPanel::Focus => self.config.show_tab_focus = enabled,
+            ExpandedPanel::Shelf => self.config.show_tab_shelf = enabled,
+            ExpandedPanel::Perf => self.config.show_tab_perf = enabled,
+        }
+    }
+
+    fn ensure_valid_expanded_panel(&mut self) {
+        let panels = self.expanded_panels();
+        if !panels.contains(&self.expanded_panel) {
+            self.expanded_panel = panels[0];
+        }
+    }
+
+    fn reorder_expanded_tab(&mut self, moving: ExpandedPanel, target: ExpandedPanel) -> bool {
+        if moving == target {
+            return false;
+        }
+        let mut order: Vec<String> = Vec::with_capacity(ALL_EXPANDED_PANELS.len());
+        for raw in &self.config.tab_order {
+            if let Some(p) = ExpandedPanel::from_id(raw) {
+                let id = p.id().to_string();
+                if !order.contains(&id) {
+                    order.push(id);
+                }
+            }
+        }
+        for p in ALL_EXPANDED_PANELS {
+            let id = p.id().to_string();
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        let Some(from) = order.iter().position(|s| s == moving.id()) else {
+            return false;
+        };
+        let Some(to) = order.iter().position(|s| s == target.id()) else {
+            return false;
+        };
+        if from == to {
+            return false;
+        }
+        let item = order.remove(from);
+        order.insert(to, item);
+        self.config.tab_order = order;
+        true
+    }
+
+    fn expanded_panels(&self) -> Vec<ExpandedPanel> {
+        let mut out = Vec::with_capacity(ALL_EXPANDED_PANELS.len());
+        for raw in &self.config.tab_order {
+            if let Some(p) = ExpandedPanel::from_id(raw) {
+                if self.is_tab_enabled(p) && !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        for p in ALL_EXPANDED_PANELS {
+            if self.is_tab_enabled(p) && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        if out.is_empty() {
+            out.push(ExpandedPanel::Media);
+        }
+        out
     }
     fn lyric_fallback_text(&self) -> String {
         let title = self.media.title.trim();
@@ -1490,6 +1664,7 @@ impl UiState {
             let w = (444.0 * scale).min(CANVAS_W - 16.0);
             let h = match self.expanded_panel {
                 ExpandedPanel::ControlCenter => 194.0 * scale,
+                ExpandedPanel::Mixer => 218.0 * scale,
                 ExpandedPanel::Widgets => 218.0 * scale,
                 ExpandedPanel::Focus => 184.0 * scale,
                 ExpandedPanel::Perf => 182.0 * scale,
@@ -1751,6 +1926,11 @@ impl UiState {
         }
         consider(self.idle_trim_at);
         consider(self.search_debounce_at);
+        if let Some(d) = self.page_rail_drag {
+            if d.mode == PageRailMode::Pending {
+                consider(Some(d.pressed_at + std::time::Duration::from_millis(350)));
+            }
+        }
 
         // Schedule exact zero-CPU wakeup for the next synced lyric sentence (or marquee start)!
         if !self.expanded && self.is_lyric_pill_active() {
@@ -1849,9 +2029,9 @@ impl UiState {
             } else if (self.is_lyric_pill_active()
                 && self.config.lyrics_idle_lines.clamp(1, 3) == 1
                 && self.config.lyrics_transition == "karaoke")
-                || self.wants_live_spectrum()
+                || (self.wants_live_spectrum() && self.config.visualizer_style == "bars")
             {
-                33_333 // 30Hz silky low-GPU karaoke sweep or live WASAPI spectrum in collapsed pill
+                33_333 // 30Hz silky low-GPU karaoke sweep or live WASAPI bars in collapsed pill
             } else {
                 50_000 // 20Hz ultra-low-GPU EQ when collapsed pill
             }
@@ -1937,6 +2117,14 @@ impl UiState {
                 }
             }
         }
+        if let Some(ref mut d) = self.page_rail_drag {
+            if d.mode == PageRailMode::Pending
+                && now.duration_since(d.pressed_at) >= std::time::Duration::from_millis(350)
+            {
+                d.mode = PageRailMode::Reorder;
+                self.dirty = true;
+            }
+        }
         if let Some(open_at) = self.hover_open_at {
             if now >= open_at {
                 self.hover_open_at = None;
@@ -1945,6 +2133,23 @@ impl UiState {
                     self.expanded = true;
                     self.dirty = true;
                 }
+            }
+        }
+        if self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::Mixer
+            && !matches!(self.active_slider, Some((SliderId::MixerSession(_), ..)))
+            && !self
+                .mixer_hold_until
+                .map(|t| now < t)
+                .unwrap_or(false)
+        {
+            let stale = self
+                .mixer_last_refresh
+                .map(|t| now.duration_since(t) >= std::time::Duration::from_secs(3))
+                .unwrap_or(true);
+            if stale {
+                self.mixer_last_refresh = Some(now);
+                effects.push(UiEffect::RefreshAudioSessions);
             }
         }
         if self.show_now_playing()
@@ -2180,6 +2385,7 @@ impl UiState {
             || !self.expanded
             || self.config.keep_expanded
             || self.active_slider.is_some()
+            || self.page_rail_drag.is_some()
             || self.focused_field.is_some()
         {
             return;
@@ -2216,7 +2422,10 @@ impl UiState {
         self.hover_open_at = None;
         self.pending_shelf_row = None;
 
-        if self.active_slider.is_some() || self.focused_field.is_some() {
+        if self.active_slider.is_some()
+            || self.page_rail_drag.is_some()
+            || self.focused_field.is_some()
+        {
             return;
         }
 
@@ -2387,6 +2596,56 @@ impl UiState {
         self.mouse_x = x;
         self.mouse_y = y;
         let mut effects = Vec::new();
+        if let Some(mut drag) = self.page_rail_drag {
+            if drag.mode == PageRailMode::Pending && (y - drag.start_y).abs() >= 4.0 {
+                drag.mode = if drag.pressed_at.elapsed() >= std::time::Duration::from_millis(350) {
+                    PageRailMode::Reorder
+                } else {
+                    PageRailMode::Scrub
+                };
+            }
+            if drag.mode != PageRailMode::Pending {
+                if let Some((start_y, spacing, count)) = self.page_rail_bounds {
+                    if count > 1 && spacing > 1.0 {
+                        let idx = ((y - start_y) / spacing)
+                            .round()
+                            .clamp(0.0, (count - 1) as f32)
+                            as usize;
+                        let panels = self.expanded_panels();
+                        if let Some(&target) = panels.get(idx) {
+                            match drag.mode {
+                                PageRailMode::Scrub if target != self.expanded_panel => {
+                                    self.expanded_panel = target;
+                                    if target == ExpandedPanel::Widgets {
+                                        effects.push(UiEffect::RefreshWeather { force: false });
+                                    } else if target == ExpandedPanel::ControlCenter {
+                                        self.cc_last_refresh = Some(Instant::now());
+                                        effects.push(UiEffect::RefreshControlCenter);
+                                    } else if target == ExpandedPanel::Mixer {
+                                        self.mixer_scroll_y = 0.0;
+                                        self.mixer_edge_hit_at = None;
+                                        self.mixer_last_refresh = Some(Instant::now());
+                                        effects.push(UiEffect::RefreshAudioSessions);
+                                    }
+                                    self.dirty = true;
+                                }
+                                PageRailMode::Reorder
+                                    if target != drag.panel
+                                        && self.reorder_expanded_tab(drag.panel, target) =>
+                                {
+                                    drag.reordered = true;
+                                    self.expanded_panel = drag.panel;
+                                    self.dirty = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            self.page_rail_drag = Some(drag);
+            return effects;
+        }
         if let Some((sid, rect, min, max)) = self.active_slider {
             self.apply_slider_pos(sid, rect, min, max, x, &mut effects, false);
             self.dirty = true;
@@ -2911,33 +3170,69 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.notif_center_open = false;
                     self.search_open = false;
                     self.expanded_panel = panel;
-                    if panel == ExpandedPanel::Widgets {
+                    self.ensure_valid_expanded_panel();
+        if self.expanded_panel == ExpandedPanel::Widgets {
                         effects.push(UiEffect::RefreshWeather { force: false });
-                    } else if panel == ExpandedPanel::ControlCenter {
+                    } else if self.expanded_panel == ExpandedPanel::ControlCenter {
                         self.cc_last_refresh = Some(Instant::now());
                         effects.push(UiEffect::RefreshControlCenter);
+                    } else if self.expanded_panel == ExpandedPanel::Mixer {
+                        self.mixer_scroll_y = 0.0;
+                        self.mixer_edge_hit_at = None;
+                        self.mixer_last_refresh = Some(Instant::now());
+                        effects.push(UiEffect::RefreshAudioSessions);
                     }
+                    self.page_rail_drag = Some(PageRailDrag {
+                        panel: self.expanded_panel,
+                        start_y: y,
+                        pressed_at: Instant::now(),
+                        mode: PageRailMode::Pending,
+                        reordered: false,
+                    });
                 }
                 WidgetAction::ToggleControlCenterPanel => {
                     self.audio_picker_open = false;
                     self.notif_center_open = false;
                     self.search_open = false;
                     if self.expanded_panel == ExpandedPanel::ControlCenter {
-                        self.expanded_panel = ExpandedPanel::Media;
+                        let fallback = self.expanded_panels()[0];
+                        self.expanded_panel = if fallback == ExpandedPanel::ControlCenter {
+                            ExpandedPanel::Media
+                        } else {
+                            fallback
+                        };
                     } else {
                         self.expanded_panel = ExpandedPanel::ControlCenter;
                         self.cc_last_refresh = Some(Instant::now());
                         effects.push(UiEffect::RefreshControlCenter);
                     }
                 }
-                WidgetAction::ToggleControlCenterEnabled => {
-                    self.config.show_control_center = !self.config.show_control_center;
-                    if !self.config.show_control_center
-                        && self.expanded_panel == ExpandedPanel::ControlCenter
-                    {
-                        self.expanded_panel = ExpandedPanel::Media;
+                WidgetAction::ToggleExpandedTab(panel) => {
+                    let cur = self.is_tab_enabled(panel);
+                    if !cur || self.expanded_panels().len() > 1 {
+                        self.set_tab_enabled(panel, !cur);
+                        self.ensure_valid_expanded_panel();
+                        if !cur
+                            && panel == ExpandedPanel::Mixer
+                            && self.expanded_panel == ExpandedPanel::Mixer
+                        {
+                            self.mixer_last_refresh = Some(Instant::now());
+                            effects.push(UiEffect::RefreshAudioSessions);
+                        }
+                        effects.push(UiEffect::SaveConfig);
                     }
-                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::MixerToggleMute(idx) => {
+                    if let Some(s) = self.mixer_sessions.get_mut(idx) {
+                        s.muted = !s.muted;
+                        self.mixer_hold_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(600));
+                        effects.push(UiEffect::SetSessionMute {
+                            id: s.id.clone(),
+                            muted: s.muted,
+                        });
+                        self.dirty = true;
+                    }
                 }
                 WidgetAction::CcToggleWifi => {
                     if self.control_center.wifi_available && !self.control_center.wifi_busy {
@@ -3225,6 +3520,13 @@ WidgetAction::SelectSearchTab(tab) => {
 
     pub fn on_mouse_up(&mut self, x: f32) -> Vec<UiEffect> {
         let mut effects = Vec::new();
+        if let Some(drag) = self.page_rail_drag.take() {
+            if drag.reordered {
+                effects.push(UiEffect::SaveConfig);
+            }
+            self.maybe_auto_collapse_on_leave(Instant::now());
+            self.dirty = true;
+        }
         if let Some((idx, _, _)) = self.pending_shelf_row.take() {
             if let Some(p) = self.config.pinned_files.get(idx).cloned() {
                 effects.push(UiEffect::OpenFilePath(p));
@@ -3342,6 +3644,71 @@ WidgetAction::SelectSearchTab(tab) => {
                 effects.push(UiEffect::SetBrightness(next));
                 return effects;
             }
+            if self.expanded_panel == ExpandedPanel::Mixer && delta != 0 {
+                let hit_slider = self.widgets.iter().find_map(|w| {
+                    if !w.rect.contains(self.mouse_x, self.mouse_y) {
+                        return None;
+                    }
+                    match w.action {
+                        WidgetAction::DragSlider {
+                            id: SliderId::MixerMaster,
+                            ..
+                        } => Some(SliderId::MixerMaster),
+                        WidgetAction::DragSlider {
+                            id: SliderId::MixerSession(i),
+                            ..
+                        } => Some(SliderId::MixerSession(i)),
+                        _ => None,
+                    }
+                });
+                if let Some(SliderId::MixerMaster) = hit_slider {
+                    let step = if delta > 0 { 4 } else { -4 };
+                    effects.push(UiEffect::AdjustVolume(step));
+                    return effects;
+                } else if let Some(SliderId::MixerSession(idx)) = hit_slider {
+                    if let Some(s) = self.mixer_sessions.get_mut(idx) {
+                        let step = if delta > 0 { 5 } else { -5 };
+                        let next = (s.volume as i32 + step).clamp(0, 100) as u8;
+                        s.volume = next;
+                        s.muted = next == 0;
+                        self.mixer_hold_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(600));
+                        effects.push(UiEffect::SetSessionVolume {
+                            id: s.id.clone(),
+                            volume: next,
+                        });
+                        self.dirty = true;
+                        return effects;
+                    }
+                } else if self.mixer_max_scroll > 0.5
+                    && self.mixer_list_rect.contains(self.mouse_x, self.mouse_y)
+                {
+                    let at_top = self.mixer_scroll_y <= 0.5 && delta > 0;
+                    let at_bottom = self.mixer_scroll_y >= self.mixer_max_scroll - 0.5 && delta < 0;
+                    if at_top || at_bottom {
+                        let ready = self
+                            .mixer_edge_hit_at
+                            .map(|t| t.elapsed() >= std::time::Duration::from_millis(160))
+                            .unwrap_or(true);
+                        if !ready {
+                            return effects;
+                        }
+                        self.mixer_edge_hit_at = None;
+                        self.mixer_scroll_y = 0.0;
+                        // fall through to tab cycling
+                    } else {
+                        let prev = self.mixer_scroll_y;
+                        let next = (prev - (delta as f32) * 0.35).clamp(0.0, self.mixer_max_scroll);
+                        self.mixer_scroll_y = next;
+                        let hit_edge = (next <= 0.5 && prev > 0.5)
+                            || (next >= self.mixer_max_scroll - 0.5
+                                && prev < self.mixer_max_scroll - 0.5);
+                        self.mixer_edge_hit_at = if hit_edge { Some(Instant::now()) } else { None };
+                        self.dirty = true;
+                        return effects;
+                    }
+                }
+            }
             if over_volume {
                 let step = if delta > 0 { 4 } else { -4 };
                 effects.push(UiEffect::AdjustVolume(step));
@@ -3357,11 +3724,14 @@ WidgetAction::SelectSearchTab(tab) => {
                     (idx + panels.len() - 1) % panels.len()
                 };
                 self.expanded_panel = panels[next_idx];
-                if self.expanded_panel == ExpandedPanel::Widgets {
+        if self.expanded_panel == ExpandedPanel::Widgets {
                     effects.push(UiEffect::RefreshWeather { force: false });
                 } else if self.expanded_panel == ExpandedPanel::ControlCenter {
                     self.cc_last_refresh = Some(Instant::now());
                     effects.push(UiEffect::RefreshControlCenter);
+                } else if self.expanded_panel == ExpandedPanel::Mixer {
+                    self.mixer_last_refresh = Some(Instant::now());
+                    effects.push(UiEffect::RefreshAudioSessions);
                 }
                 self.dirty = true;
             }
@@ -3546,7 +3916,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     }
                 }
             }
-            SliderId::Volume => {
+            SliderId::Volume | SliderId::MixerMaster => {
                 let lvl = val.round().clamp(0.0, 100.0) as u32;
                 let next_muted = lvl == 0;
                 if self.volume.level != lvl || self.volume.muted != next_muted {
@@ -3559,6 +3929,30 @@ WidgetAction::SelectSearchTab(tab) => {
                 if !self.expanded {
                     self.volume_hud_until =
                         Some(Instant::now() + std::time::Duration::from_millis(1600));
+                }
+            }
+            SliderId::MixerSession(idx) => {
+                if let Some(s) = self.mixer_sessions.get_mut(idx) {
+                    let pct = val.round().clamp(0.0, 100.0) as u8;
+                    let next_muted = pct == 0;
+                    let now = Instant::now();
+                    let changed = s.volume != pct || s.muted != next_muted;
+                    s.volume = pct;
+                    s.muted = next_muted;
+                    self.mixer_hold_until =
+                        Some(now + std::time::Duration::from_millis(600));
+                    let due = is_release
+                        || self
+                            .mixer_last_sent
+                            .map(|t| now.duration_since(t) >= std::time::Duration::from_millis(35))
+                            .unwrap_or(true);
+                    if (changed && due) || is_release {
+                        self.mixer_last_sent = Some(now);
+                        effects.push(UiEffect::SetSessionVolume {
+                            id: s.id.clone(),
+                            volume: pct,
+                        });
+                    }
                 }
             }
             SliderId::Brightness => {
@@ -4216,7 +4610,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     let p90_idx = ((widths.len() - 1) * 9) / 10;
                     widths[p90_idx]
                         .max(min_preserve_wrap_w + 2.0)
-                        .clamp(185.0 * eff_fscale, base_col_w)
+                        .clamp((185.0 * eff_fscale).min(base_col_w), base_col_w)
                 };
 
                 // Precompute exact fixed height across every real 1/2/3-sentence window of the song
@@ -5804,6 +6198,9 @@ WidgetAction::SelectSearchTab(tab) => {
         crisp: bool,
     ) {
         let s = self.config.scale.clamp(0.85, 1.25);
+        if !self.is_tab_enabled(self.expanded_panel) {
+            self.ensure_valid_expanded_panel();
+        }
         let pad_x = 16.0 * s;
         let pad_r = pad_x + 10.0 * s; // Extra right gutter for the vertical page-indicator dots
         let pad_y = 14.0 * s;
@@ -6129,24 +6526,75 @@ WidgetAction::SelectSearchTab(tab) => {
 
         // Vertical page rail on the right edge matching scroll wheel cycling
         let panels = self.expanded_panels();
+        let rail_dot_x = cx + cw - 9.5 * s;
+        let rail_spacing = 12.0;
+        let rail_total_h = (panels.len().saturating_sub(1) as f32) * rail_spacing;
+        let rail_start_y = cy + (ch - rail_total_h) * 0.5;
+        self.page_rail_bounds = if panels.len() > 1 {
+            Some((rail_start_y, rail_spacing, panels.len()))
+        } else {
+            None
+        };
+        let rail_mode = self.page_rail_drag.map(|d| d.mode);
+        let rail_rect = RectF {
+            x: rail_dot_x - 7.5,
+            y: rail_start_y - 9.0,
+            w: 15.0,
+            h: rail_total_h + 18.0,
+        };
+        let rail_hov = rail_mode.is_some() || rail_rect.contains(self.mouse_x, self.mouse_y);
         let draw_page_dots = |r: &mut NativeRenderer,
                               widgets: &mut Vec<HitItem>,
                               active_panel: ExpandedPanel| {
-            let dot_x = cx + cw - 9.5 * s;
-            let spacing = 12.0;
-            let total_h = (panels.len() as f32 - 1.0) * spacing;
-            let start_y = cy + (ch - total_h) * 0.5;
+            if panels.len() <= 1 {
+                return;
+            }
+            if rail_hov {
+                let is_reorder = rail_mode == Some(PageRailMode::Reorder);
+                r.fill_rounded_rect(
+                    rail_rect.x,
+                    rail_rect.y,
+                    rail_rect.w,
+                    rail_rect.h,
+                    7.5,
+                    if is_reorder {
+                        accent.with_alpha(0.18)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.08)
+                    },
+                );
+                if is_reorder {
+                    r.draw_rounded_rect(
+                        rail_rect.x,
+                        rail_rect.y,
+                        rail_rect.w,
+                        rail_rect.h,
+                        7.5,
+                        1.0,
+                        accent.with_alpha(0.55),
+                    );
+                }
+            }
             for (i, panel) in panels.iter().enumerate() {
-                let dy = start_y + i as f32 * spacing;
+                let dy = rail_start_y + i as f32 * rail_spacing;
                 let is_cur = *panel == active_panel;
                 if is_cur {
-                    r.fill_rounded_rect(dot_x - 1.9, dy - 5.5, 3.8, 11.0, 1.9, accent);
+                    let is_reorder = rail_mode == Some(PageRailMode::Reorder);
+                    let (pw, ph) = if is_reorder { (5.0, 13.0) } else { (3.8, 11.0) };
+                    r.fill_rounded_rect(
+                        rail_dot_x - pw * 0.5,
+                        dy - ph * 0.5,
+                        pw,
+                        ph,
+                        pw * 0.5,
+                        accent,
+                    );
                 } else {
-                    r.fill_circle(dot_x, dy, 2.2, Rgba::new(1.0, 1.0, 1.0, 0.34));
+                    r.fill_circle(rail_dot_x, dy, 2.2, Rgba::new(1.0, 1.0, 1.0, 0.34));
                 }
                 widgets.push(HitItem {
                     rect: RectF {
-                        x: dot_x - 6.5,
+                        x: rail_dot_x - 6.5,
                         y: dy - 6.0,
                         w: 13.0,
                         h: 12.0,
@@ -6502,6 +6950,325 @@ WidgetAction::SelectSearchTab(tab) => {
             }
 
             draw_page_dots(r, &mut self.widgets, ExpandedPanel::ControlCenter);
+            return;
+        }
+
+        if self.expanded_panel == ExpandedPanel::Mixer {
+            let hdr_txt = tr.mixer_title.to_uppercase();
+            let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
+                .clamp(82.0, 178.0);
+            r.draw_glass_pill_btn(art_x, hdr_y, hdr_w, hdr_h, hdr_h * 0.5, false, false, accent);
+            r.draw_text(
+                &hdr_txt,
+                art_x,
+                hdr_y,
+                hdr_w,
+                hdr_h,
+                family,
+                10.0 * fscale,
+                700,
+                accent,
+                TextAlign::Center,
+                crisp,
+            );
+
+            let panel_x = cx + pad_x;
+            let panel_y = header_panel_y;
+            let panel_w = (cw - pad_x - pad_r).max(120.0);
+            let panel_h = (ch - (panel_y - cy) - pad_bottom).max(80.0);
+            r.draw_liquid_glass_panel(
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                16.0 * s,
+                neutral_glass,
+                self.config.specular_intensity,
+            );
+
+            let inner_pad = 10.0 * s;
+            let row_h = (28.0 * s).round();
+            let row_x = panel_x + inner_pad;
+            let row_w = (panel_w - inner_pad * 2.0).max(80.0);
+            let btn_w = (22.0 * s).round();
+            let label_w = (108.0 * s).round();
+            let pct_w = (34.0 * s).round();
+            let gap = (6.0 * s).round();
+            let track_x = row_x + btn_w + gap + label_w + gap;
+            let track_w = (row_w - btn_w - label_w - pct_w - gap * 3.0).max(48.0);
+
+            // helper draws one mixer row (hover highlight, mute button, label, glass slider, % readout)
+            let draw_mixer_row = |r: &mut NativeRenderer,
+                                  widgets: &mut Vec<HitItem>,
+                                  ry: f32,
+                                  clip_top: f32,
+                                  clip_bot: f32,
+                                  label: &str,
+                                  vol: u8,
+                                  muted: bool,
+                                  active_dot: bool,
+                                  mute_action: WidgetAction,
+                                  slider_id: SliderId| {
+                let vis_top = ry.max(clip_top);
+                let vis_bot = (ry + row_h).min(clip_bot);
+                let can_hit = vis_bot - vis_top >= 6.0;
+                let row_rect = RectF {
+                    x: row_x - 4.0 * s,
+                    y: vis_top,
+                    w: row_w + 8.0 * s,
+                    h: (vis_bot - vis_top).max(0.0),
+                };
+                if can_hit && row_rect.contains(self.mouse_x, self.mouse_y) {
+                    r.fill_rounded_rect(
+                        row_x - 4.0 * s,
+                        ry,
+                        row_w + 8.0 * s,
+                        row_h,
+                        8.0 * s,
+                        Rgba::new(1.0, 1.0, 1.0, 0.055),
+                    );
+                }
+
+                let m_rect = RectF {
+                    x: row_x,
+                    y: ry + (row_h - btn_w) * 0.5,
+                    w: btn_w,
+                    h: btn_w,
+                };
+                let m_hit = RectF {
+                    x: m_rect.x,
+                    y: m_rect.y.max(clip_top),
+                    w: m_rect.w,
+                    h: (m_rect.y + m_rect.h).min(clip_bot) - m_rect.y.max(clip_top),
+                };
+                let m_hov = m_hit.h >= 6.0 && m_hit.contains(self.mouse_x, self.mouse_y);
+                r.fill_circle(
+                    m_rect.x + btn_w * 0.5,
+                    m_rect.y + btn_w * 0.5,
+                    btn_w * 0.5,
+                    if muted {
+                        Rgba::u8(248, 113, 113, if m_hov { 0.28 } else { 0.18 })
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, if m_hov { 0.16 } else { 0.08 })
+                    },
+                );
+                let icon_col = if muted {
+                    Rgba::u8(248, 113, 113, 0.95)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.90)
+                };
+                draw_volume_icon(
+                    r,
+                    m_rect.x + btn_w * 0.5,
+                    m_rect.y + btn_w * 0.5,
+                    muted,
+                    icon_col,
+                );
+                if m_hit.h >= 6.0 {
+                    widgets.push(HitItem {
+                        rect: m_hit,
+                        action: mute_action,
+                    });
+                }
+
+                let lx = row_x + btn_w + gap;
+                if active_dot {
+                    r.fill_circle(lx + 2.5 * s, ry + row_h * 0.5, 2.2 * s, accent);
+                }
+                let tx = if active_dot { lx + 8.0 * s } else { lx };
+                let tw = if active_dot {
+                    (label_w - 8.0 * s).max(20.0)
+                } else {
+                    label_w
+                };
+                r.push_rect_clip(tx, ry, tw, row_h);
+                r.draw_text(
+                    label,
+                    tx,
+                    ry,
+                    tw,
+                    row_h,
+                    family,
+                    10.2 * fscale,
+                    if active_dot { 700 } else { 600 },
+                    Rgba::new(1.0, 1.0, 1.0, if muted { 0.45 } else { 0.92 }),
+                    TextAlign::Left,
+                    crisp,
+                );
+                r.pop_rect_clip();
+
+                let th = (6.0 * s).max(5.0);
+                let ty = ry + (row_h - th) * 0.5;
+                let tr_rect = RectF {
+                    x: track_x,
+                    y: (ry + 2.0).max(clip_top),
+                    w: track_w,
+                    h: (ry + row_h - 2.0).min(clip_bot) - (ry + 2.0).max(clip_top),
+                };
+                r.fill_rounded_rect(
+                    track_x,
+                    ty,
+                    track_w,
+                    th,
+                    th * 0.5,
+                    Rgba::new(1.0, 1.0, 1.0, 0.14),
+                );
+                let frac = if muted {
+                    0.0
+                } else {
+                    vol.min(100) as f32 / 100.0
+                };
+                let fill_w = (track_w * frac).max(0.0);
+                if fill_w > 0.5 {
+                    r.fill_rounded_rect(
+                        track_x,
+                        ty,
+                        fill_w.max(th),
+                        th,
+                        th * 0.5,
+                        accent.with_alpha(0.92),
+                    );
+                }
+                let thumb_x = (track_x + fill_w).clamp(track_x + 4.0, track_x + track_w - 4.0);
+                let thumb_r = if tr_rect.h >= 6.0 && tr_rect.contains(self.mouse_x, self.mouse_y) {
+                    6.0 * s
+                } else {
+                    5.0 * s
+                };
+                r.fill_circle(
+                    thumb_x,
+                    ty + th * 0.5,
+                    thumb_r,
+                    Rgba::new(1.0, 1.0, 1.0, if muted { 0.55 } else { 0.98 }),
+                );
+                if tr_rect.h >= 6.0 {
+                    widgets.push(HitItem {
+                        rect: tr_rect,
+                        action: WidgetAction::DragSlider {
+                            id: slider_id,
+                            min: 0.0,
+                            max: 100.0,
+                        },
+                    });
+                }
+
+                let mut pct_buf = [0u8; 8];
+                let pct_txt = format_pct_buf(if muted { 0 } else { vol.min(100) }, &mut pct_buf);
+                r.draw_text(
+                    pct_txt,
+                    track_x + track_w + gap,
+                    ry,
+                    pct_w,
+                    row_h,
+                    family,
+                    9.8 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, if muted { 0.42 } else { 0.80 }),
+                    TextAlign::Right,
+                    crisp,
+                );
+            };
+
+            let master_y = panel_y + inner_pad * 0.7;
+            let master_label = self
+                .audio_devices
+                .iter()
+                .find(|d| d.is_default)
+                .map(|d| short_audio_device_name(&d.name))
+                .unwrap_or(tr.mixer_master);
+            draw_mixer_row(
+                r,
+                &mut self.widgets,
+                master_y,
+                master_y,
+                master_y + row_h,
+                master_label,
+                self.volume.level.min(100) as u8,
+                self.volume.muted,
+                true,
+                WidgetAction::ToggleMute,
+                SliderId::MixerMaster,
+            );
+
+            let div_y = master_y + row_h + 4.0 * s;
+            r.fill_rounded_rect(
+                row_x,
+                div_y,
+                row_w,
+                1.0,
+                0.5,
+                Rgba::new(1.0, 1.0, 1.0, 0.12),
+            );
+
+            let list_y = div_y + 5.0 * s;
+            let list_h = (panel_y + panel_h - list_y - inner_pad * 0.6).max(24.0);
+            self.mixer_list_rect = RectF {
+                x: panel_x,
+                y: list_y,
+                w: panel_w,
+                h: list_h,
+            };
+            let step_h = row_h + 2.0 * s;
+            let total_h = self.mixer_sessions.len() as f32 * step_h;
+            self.mixer_max_scroll = (total_h - list_h).max(0.0);
+            self.mixer_scroll_y = self.mixer_scroll_y.clamp(0.0, self.mixer_max_scroll);
+
+            if self.mixer_sessions.is_empty() {
+                r.draw_text(
+                    tr.mixer_no_apps,
+                    panel_x + inner_pad,
+                    list_y,
+                    panel_w - inner_pad * 2.0,
+                    list_h,
+                    family,
+                    10.5 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.48),
+                    TextAlign::Center,
+                    crisp,
+                );
+            } else {
+                r.push_rect_clip(panel_x + 2.0, list_y, panel_w - 4.0, list_h);
+                for (i, sess) in self.mixer_sessions.iter().enumerate() {
+                    let ry = list_y + i as f32 * step_h - self.mixer_scroll_y;
+                    if ry + row_h < list_y || ry > list_y + list_h {
+                        continue;
+                    }
+                    let lbl = if sess.is_system {
+                        tr.mixer_system_sounds
+                    } else {
+                        sess.name.as_str()
+                    };
+                    draw_mixer_row(
+                        r,
+                        &mut self.widgets,
+                        ry,
+                        list_y,
+                        list_y + list_h,
+                        lbl,
+                        sess.volume,
+                        sess.muted,
+                        sess.active,
+                        WidgetAction::MixerToggleMute(i),
+                        SliderId::MixerSession(i),
+                    );
+                }
+                r.pop_rect_clip();
+                if self.mixer_max_scroll > 0.5 {
+                    let sb_h = (list_h * (list_h / total_h)).clamp(16.0, list_h);
+                    let sb_y = list_y + (list_h - sb_h) * (self.mixer_scroll_y / self.mixer_max_scroll);
+                    r.fill_rounded_rect(
+                        panel_x + panel_w - 5.0,
+                        sb_y,
+                        2.5,
+                        sb_h,
+                        1.25,
+                        Rgba::new(1.0, 1.0, 1.0, 0.28),
+                    );
+                }
+            }
+
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Mixer);
             return;
         }
 
@@ -8740,7 +9507,9 @@ WidgetAction::SelectSearchTab(tab) => {
             let thumb_x = vol_track.x + vol_track.w * vol_pct.clamp(0.0, 1.0);
             let badge_w = 36.0;
             let badge_h = 17.0;
-            let badge_x = (thumb_x - badge_w * 0.5).clamp(cx + 8.0, cx + cw - pad_r - badge_w);
+            let badge_min = cx + 8.0;
+            let badge_max = (cx + cw - pad_r - badge_w).max(badge_min);
+            let badge_x = (thumb_x - badge_w * 0.5).clamp(badge_min, badge_max);
             let badge_y = (vol_track.y - badge_h - 2.0).max(cy + 4.0);
             r.fill_rounded_rect(
                 badge_x,
@@ -11790,18 +12559,49 @@ WidgetAction::SelectSearchTab(tab) => {
                     crisp,
                 );
 
-                let cc_en = self.config.show_control_center;
-                y = self.draw_toggle_row(
+                let t_media = self.config.show_tab_media;
+                let t_cc = self.config.show_control_center;
+                let t_mixer = self.config.show_tab_mixer;
+                y = self.draw_pills_row(
                     r,
                     inner_x,
                     y,
                     row_w,
                     view_y,
                     view_h,
-                    tr.control_center_toggle_title,
-                    tr.control_center_toggle_sub,
-                    cc_en,
-                    WidgetAction::ToggleControlCenterEnabled,
+                    tr.island_tabs_title,
+                    tr.island_tabs_sub,
+                    &[
+                        (tr.tab_media_pill, t_media, WidgetAction::ToggleExpandedTab(ExpandedPanel::Media)),
+                        (tr.tb_cc, t_cc, WidgetAction::ToggleExpandedTab(ExpandedPanel::ControlCenter)),
+                        (tr.tab_mixer_pill, t_mixer, WidgetAction::ToggleExpandedTab(ExpandedPanel::Mixer)),
+                    ],
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let t_widgets = self.config.show_tab_widgets;
+                let t_focus = self.config.show_tab_focus;
+                let t_shelf = self.config.show_tab_shelf;
+                let t_perf = self.config.show_tab_perf;
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.island_tabs_more_title,
+                    tr.island_tabs_more_sub,
+                    &[
+                        (tr.tab_widgets_pill, t_widgets, WidgetAction::ToggleExpandedTab(ExpandedPanel::Widgets)),
+                        (tr.tab_focus_pill, t_focus, WidgetAction::ToggleExpandedTab(ExpandedPanel::Focus)),
+                        (tr.tab_shelf_pill, t_shelf, WidgetAction::ToggleExpandedTab(ExpandedPanel::Shelf)),
+                        (tr.tab_perf_pill, t_perf, WidgetAction::ToggleExpandedTab(ExpandedPanel::Perf)),
+                    ],
                     accent,
                     family,
                     fscale,
@@ -14027,6 +14827,27 @@ fn format_duration_buf(secs: f64, buf: &mut [u8; 16]) -> &str {
     std::str::from_utf8(&buf[..len]).unwrap_or("0:00")
 }
 
+fn format_pct_buf(pct: u8, buf: &mut [u8; 8]) -> &str {
+    use std::io::Write;
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    let _ = write!(cur, "{}%", pct.min(100));
+    let len = cur.position() as usize;
+    std::str::from_utf8(&buf[..len]).unwrap_or("0%")
+}
+
+fn short_audio_device_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    if trimmed.len() > 18 {
+        if let Some((head, _)) = trimmed.split_once(" (") {
+            let h = head.trim();
+            if !h.is_empty() {
+                return h;
+            }
+        }
+    }
+    trimmed
+}
+
 /// Smooth Apple Music-style ping-pong horizontal scroll offset (pause -> glide left -> pause -> glide back).
 fn ping_pong_offset(elapsed: f32, overflow: f32, speed: f32) -> f32 {
     if overflow <= 0.5 || speed <= 1.0 {
@@ -14310,7 +15131,7 @@ fn score_wrap_lyric_dp_with_space(
     let full_w = r.measure_text_width(trimmed, family, size, weight).ceil();
     if full_w <= max_col_w + 1.0 {
         let fit_sz = if full_w > max_fit_w - 2.0 {
-            (size * ((max_fit_w - 2.0) / full_w)).clamp(9.0, size)
+            (size * ((max_fit_w - 2.0) / full_w)).clamp(9.0f32.min(size), size)
         } else {
             size
         };
@@ -14330,7 +15151,7 @@ fn score_wrap_lyric_dp_with_space(
     let m = words.len();
     if m <= 1 {
         let fit_sz = if full_w > max_fit_w - 2.0 {
-            (size * ((max_fit_w - 2.0) / full_w)).clamp(9.0, size)
+            (size * ((max_fit_w - 2.0) / full_w)).clamp(9.0f32.min(size), size)
         } else {
             size
         };
@@ -14451,7 +15272,7 @@ fn score_wrap_lyric_dp_with_space(
     }
 
     let fit_sz = if widest > max_fit_w - 2.0 && widest > 1.0 {
-        (size * ((max_fit_w - 2.0) / widest)).clamp(9.0, size)
+        (size * ((max_fit_w - 2.0) / widest)).clamp(9.0f32.min(size), size)
     } else {
         size
     };
@@ -14634,7 +15455,7 @@ fn restyle_wrapped_block(
         widths.push(pw);
     }
     let fit_sz = if widest > max_fit - 2.0 && widest > 1.0 {
-        (render_size * ((max_fit - 2.0) / widest)).clamp(9.0, render_size)
+        (render_size * ((max_fit - 2.0) / widest)).clamp(9.0f32.min(render_size), render_size)
     } else {
         render_size
     };
@@ -15023,6 +15844,14 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         keywords: "telemetry cpu ram gpu temp temperature thong so hieu nang nhiet do",
     },
     SettingsCatalogItem {
+        id: "island_tabs",
+        tab: StudioTab::Island,
+        scroll_y: 1180.0,
+        title: |t| t.island_tabs_title,
+        subtitle: |t| t.island_tabs_sub,
+        keywords: "tabs pages volume mixer focus shelf widgets perf trang mo rong am luong hen gio khay file",
+    },
+    SettingsCatalogItem {
         id: "control_center",
         tab: StudioTab::Island,
         scroll_y: 1180.0,
@@ -15383,13 +16212,16 @@ mod tests {
             Some(UiEffect::AdjustVolume(4))
         ));
 
-        // Expanded Island -> wheel down cycles Media -> ControlCenter -> Widgets -> Focus -> Shelf -> Perf -> Media
+        // Expanded Island -> wheel down cycles Media -> ControlCenter -> Mixer -> Widgets -> Focus -> Shelf -> Perf -> Media
         ui.expanded = true;
         assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
         assert!(!ui.wants_live_sys_stats());
         let fx_cc = ui.on_wheel(-120);
         assert!(matches!(fx_cc.first(), Some(UiEffect::RefreshControlCenter)));
         assert_eq!(ui.expanded_panel, ExpandedPanel::ControlCenter);
+        let fx_mx = ui.on_wheel(-120);
+        assert!(matches!(fx_mx.first(), Some(UiEffect::RefreshAudioSessions)));
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Mixer);
         let fx_wx = ui.on_wheel(-120);
         assert!(matches!(fx_wx.first(), Some(UiEffect::RefreshWeather { force: false })));
         assert_eq!(ui.expanded_panel, ExpandedPanel::Widgets);
@@ -15410,6 +16242,9 @@ mod tests {
         // Disabling Control Center skips it in page cycling
         ui.config.show_control_center = false;
         ui.expanded_panel = ExpandedPanel::Media;
+        let fx_mx2 = ui.on_wheel(-120);
+        assert!(matches!(fx_mx2.first(), Some(UiEffect::RefreshAudioSessions)));
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Mixer);
         let fx_wx2 = ui.on_wheel(-120);
         assert!(matches!(fx_wx2.first(), Some(UiEffect::RefreshWeather { force: false })));
         assert_eq!(ui.expanded_panel, ExpandedPanel::Widgets);
@@ -16839,5 +17674,194 @@ mod tests {
             format_media_source_badge(&browser_fallback, "MEDIA", "IDLE"),
             "BRAVE"
         );
+    }
+
+    #[test]
+    fn brightness_hud_does_not_queue_while_expanded() {
+        let cfg = AppConfig {
+            show_system_huds: true,
+            ..Default::default()
+        };
+        let mut ui = make_test_ui(cfg);
+        ui.expanded = true;
+        ui.on_system_hud(SystemHudKind::Brightness(75));
+        assert!(ui.system_hud.is_none());
+
+        ui.expanded = false;
+        assert!(!ui.show_system_hud());
+
+        ui.on_system_hud(SystemHudKind::Brightness(75));
+        assert!(ui.show_system_hud());
+    }
+
+    #[test]
+    fn expanded_tab_visibility_toggles_and_last_tab_guard() {
+        let mut ui = make_test_ui(AppConfig::default());
+        assert_eq!(ui.expanded_panels().len(), 7);
+
+        let _ = click_action(&mut ui, WidgetAction::ToggleExpandedTab(ExpandedPanel::Mixer));
+        assert!(!ui.config.show_tab_mixer);
+        assert!(!ui.expanded_panels().contains(&ExpandedPanel::Mixer));
+
+        ui.expanded_panel = ExpandedPanel::Widgets;
+        let _ = click_action(&mut ui, WidgetAction::ToggleExpandedTab(ExpandedPanel::Widgets));
+        assert!(!ui.config.show_tab_widgets);
+        assert_ne!(ui.expanded_panel, ExpandedPanel::Widgets);
+
+        for p in [
+            ExpandedPanel::ControlCenter,
+            ExpandedPanel::Focus,
+            ExpandedPanel::Shelf,
+            ExpandedPanel::Perf,
+        ] {
+            let _ = click_action(&mut ui, WidgetAction::ToggleExpandedTab(p));
+        }
+        assert_eq!(ui.expanded_panels(), vec![ExpandedPanel::Media]);
+
+        // last remaining tab must stay enabled
+        let _ = click_action(&mut ui, WidgetAction::ToggleExpandedTab(ExpandedPanel::Media));
+        assert!(ui.config.show_tab_media);
+        assert_eq!(ui.expanded_panels(), vec![ExpandedPanel::Media]);
+    }
+
+    #[test]
+    fn volume_mixer_panel_interactions_emit_effects() {
+        let mut ui = make_test_ui(AppConfig::default());
+        ui.expanded = true;
+        let fx = click_action(&mut ui, WidgetAction::SelectExpandedPanel(ExpandedPanel::Mixer));
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Mixer);
+        assert!(fx.iter().any(|e| matches!(e, UiEffect::RefreshAudioSessions)));
+
+        ui.on_audio_sessions_update(vec![crate::audio::AudioSessionInfo {
+            id: "firefox".into(),
+            name: "Firefox".into(),
+            volume: 80,
+            muted: false,
+            is_system: false,
+            active: true,
+        }]);
+        let fx_mute = click_action(&mut ui, WidgetAction::MixerToggleMute(0));
+        assert!(ui.mixer_sessions[0].muted);
+        assert!(fx_mute.iter().any(|e| matches!(
+            e,
+            UiEffect::SetSessionMute { id, muted: true } if id == "firefox"
+        )));
+
+        let mut fx_vol = Vec::new();
+        ui.apply_slider_pos(
+            SliderId::MixerSession(0),
+            RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 20.0,
+            },
+            0.0,
+            100.0,
+            42.0,
+            &mut fx_vol,
+            true,
+        );
+        assert_eq!(ui.mixer_sessions[0].volume, 42);
+        assert!(!ui.mixer_sessions[0].muted);
+        assert!(fx_vol.iter().any(|e| matches!(
+            e,
+            UiEffect::SetSessionVolume { id, volume: 42 } if id == "firefox"
+        )));
+    }
+
+    #[test]
+    fn mixer_wheel_scroll_chains_to_next_tab_at_edges() {
+        let mut ui = make_test_ui(AppConfig::default());
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::Mixer;
+        ui.mixer_max_scroll = 100.0;
+        ui.mixer_scroll_y = 0.0;
+        ui.mixer_list_rect = RectF {
+            x: 10.0,
+            y: 60.0,
+            w: 300.0,
+            h: 100.0,
+        };
+
+        // outside list (header / dot rail) switches tab immediately
+        ui.mouse_x = 20.0;
+        ui.mouse_y = 20.0;
+        let _ = ui.on_wheel(-120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Widgets);
+
+        // inside list scrolls down first, then chains at bottom edge
+        ui.expanded_panel = ExpandedPanel::Mixer;
+        ui.mixer_scroll_y = 0.0;
+        ui.mouse_x = 50.0;
+        ui.mouse_y = 90.0;
+        let _ = ui.on_wheel(-120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Mixer);
+        assert!(ui.mixer_scroll_y > 0.0);
+
+        ui.mixer_scroll_y = ui.mixer_max_scroll;
+        ui.mixer_edge_hit_at = None;
+        let _ = ui.on_wheel(-120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Widgets);
+
+        // top edge chains backwards to ControlCenter
+        ui.expanded_panel = ExpandedPanel::Mixer;
+        ui.mixer_scroll_y = 0.0;
+        ui.mixer_edge_hit_at = None;
+        let _ = ui.on_wheel(120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::ControlCenter);
+    }
+
+    #[test]
+    fn short_audio_device_name_trims_verbose_parenthetical() {
+        assert_eq!(
+            short_audio_device_name("Speakers (High Definition Audio Device)"),
+            "Speakers"
+        );
+        assert_eq!(short_audio_device_name("AirPods Pro"), "AirPods Pro");
+        let mut buf = [0u8; 8];
+        assert_eq!(format_pct_buf(42, &mut buf), "42%");
+    }
+
+    #[test]
+    fn page_rail_drag_scrubs_and_long_press_reorders_tabs() {
+        let mut ui = make_test_ui(AppConfig::default());
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::Media;
+        ui.page_rail_bounds = Some((100.0, 12.0, 7));
+
+        // immediate vertical drag scrubs across tabs
+        ui.page_rail_drag = Some(PageRailDrag {
+            panel: ExpandedPanel::Media,
+            start_y: 100.0,
+            pressed_at: Instant::now(),
+            mode: PageRailMode::Pending,
+            reordered: false,
+        });
+        let fx = ui.on_mouse_move(400.0, 124.0);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Mixer);
+        assert!(fx.iter().any(|e| matches!(e, UiEffect::RefreshAudioSessions)));
+        let _ = ui.on_mouse_up(400.0);
+
+        // long-press reorder moves Media to index 2 (after Mixer) and persists on mouse up
+        ui.expanded_panel = ExpandedPanel::Media;
+        ui.page_rail_drag = Some(PageRailDrag {
+            panel: ExpandedPanel::Media,
+            start_y: 100.0,
+            pressed_at: Instant::now() - std::time::Duration::from_millis(400),
+            mode: PageRailMode::Reorder,
+            reordered: false,
+        });
+        let _ = ui.on_mouse_move(400.0, 124.0);
+        assert_eq!(
+            &ui.expanded_panels()[..3],
+            &[
+                ExpandedPanel::ControlCenter,
+                ExpandedPanel::Mixer,
+                ExpandedPanel::Media,
+            ]
+        );
+        let fx_up = ui.on_mouse_up(400.0);
+        assert!(fx_up.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
     }
 }

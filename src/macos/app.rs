@@ -934,6 +934,9 @@ impl MacApp {
                 UiEffect::RefreshControlCenter => {
                     self.cc_ctrl.refresh();
                 }
+                UiEffect::RefreshAudioSessions
+                | UiEffect::SetSessionVolume { .. }
+                | UiEffect::SetSessionMute { .. } => {}
                 UiEffect::SetBrightness(pct) => {
                     self.cc_ctrl.set_brightness(pct);
                 }

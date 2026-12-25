@@ -1,4 +1,4 @@
-﻿use crate::{audio, config, i18n, lyrics, media, notifications, perf, system, tray};
+use crate::{audio, config, i18n, lyrics, media, notifications, perf, system, tray};
 use crate::audio::{AudioDevice, AudioSpectrum, VolumeState};
 use crate::config::AppConfig;
 use crate::lyrics::LyricsController;
@@ -56,7 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
     SWP_NOSENDCHANGING, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
-    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
     WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -79,6 +79,7 @@ const WM_APP_SPOTIFY_AUTH: u32 = WM_APP + 12;
 const WM_APP_WEATHER: u32 = WM_APP + 13;
 const WM_APP_SEARCH: u32 = WM_APP + 15;
 const WM_APP_CONTROL_CENTER: u32 = WM_APP + 16;
+const WM_APP_AUDIO_SESSIONS: u32 = WM_APP + 17;
 const WM_IME_SETCONTEXT: u32 = 0x0281;
 const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
 const WM_IME_COMPOSITION: u32 = 0x010F;
@@ -383,12 +384,15 @@ struct AppContext {
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
+    audio_sessions_latest: Arc<Mutex<Vec<audio::AudioSessionInfo>>>,
+    mixer_tx: Option<std::sync::mpsc::Sender<audio::MixerCmd>>,
     spectrum: AudioSpectrum,
     caps_lock_on: bool,
     num_lock_on: bool,
     ctrl_held: bool,
     has_laptop_lcd: bool,
     last_brightness: Option<u8>,
+    suppress_brightness_hud_until: Option<Instant>,
     brightness_timer_on: bool,
     last_device_hud_at: Instant,
     prev_bt_names: Vec<String>,
@@ -587,7 +591,7 @@ fn sync_timers(ctx: &mut AppContext) {
         // 5. Hybrid in-game / elevated-app hover watchdog (handles games & Admin windows that block
         // WM_INPUT via UIPI or exclusive Raw Input â€” 120ms when idle -> 0.00% CPU, 16ms when active!)
         let want_guard_ms = if ctx.visible && !ctx.hidden_by_fullscreen {
-            if ctx.hover_guard_ms == 16 { 16 } else { 120 }
+            if ctx.hover_guard_ms == 16 { 16 } else { 250 }
         } else {
             0
         };
@@ -628,7 +632,7 @@ fn sync_timers(ctx: &mut AppContext) {
         // 6. Laptop LCD brightness HUD monitor (ONLY on laptops with \\.\LCD + show_system_huds; 0 timers on desktops!)
         let want_bright = ctx.has_laptop_lcd && ctx.ui.config.show_system_huds && ctx.visible;
         if want_bright && !ctx.brightness_timer_on {
-            let _ = SetTimer(ctx.hwnd, TIMER_BRIGHTNESS_ID, 450, None);
+            let _ = SetTimer(ctx.hwnd, TIMER_BRIGHTNESS_ID, 700, None);
             ctx.brightness_timer_on = true;
         } else if !want_bright && ctx.brightness_timer_on {
             let _ = KillTimer(ctx.hwnd, TIMER_BRIGHTNESS_ID);
@@ -1270,7 +1274,6 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 let vol_ref = ctx.volume_latest.clone();
                 let _ = std::thread::Builder::new()
                     .name("audio-switch".to_string())
-                    .stack_size(256 * 1024)
                     .spawn(move || {
                         let _ = audio::set_default_output_device(&id);
                         let devs = audio::list_output_devices();
@@ -1497,8 +1500,41 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             UiEffect::RefreshControlCenter => {
                 ctx.cc_ctrl.refresh();
             }
+            UiEffect::RefreshAudioSessions => {
+                let tx = ctx.mixer_tx.get_or_insert_with(|| {
+                    audio::start_mixer_worker(
+                        ctx.hwnd.0 as isize,
+                        WM_APP_AUDIO_SESSIONS,
+                        ctx.audio_sessions_latest.clone(),
+                    )
+                });
+                let _ = tx.send(audio::MixerCmd::Refresh);
+            }
+            UiEffect::SetSessionVolume { id, volume } => {
+                let tx = ctx.mixer_tx.get_or_insert_with(|| {
+                    audio::start_mixer_worker(
+                        ctx.hwnd.0 as isize,
+                        WM_APP_AUDIO_SESSIONS,
+                        ctx.audio_sessions_latest.clone(),
+                    )
+                });
+                let _ = tx.send(audio::MixerCmd::SetVolume { id, volume });
+            }
+            UiEffect::SetSessionMute { id, muted } => {
+                let tx = ctx.mixer_tx.get_or_insert_with(|| {
+                    audio::start_mixer_worker(
+                        ctx.hwnd.0 as isize,
+                        WM_APP_AUDIO_SESSIONS,
+                        ctx.audio_sessions_latest.clone(),
+                    )
+                });
+                let _ = tx.send(audio::MixerCmd::SetMute { id, muted });
+            }
             UiEffect::SetBrightness(pct) => {
                 ctx.last_brightness = Some(pct);
+                // suppress poll echo while hardware brightness settles asynchronously
+                ctx.suppress_brightness_hud_until =
+                    Some(Instant::now() + std::time::Duration::from_millis(1200));
                 ctx.cc_ctrl.set_brightness(pct);
             }
             UiEffect::ToggleWifi => {
@@ -1548,7 +1584,7 @@ unsafe extern "system" fn wnd_proc(
                 let ctrl_changed = ctrl_now != ctx.ctrl_held;
                 evaluate_hover_from_cursor(ctx, ctrl_changed);
                 if ctx.hover_guard_ms == 16 {
-                    set_hover_guard_ms(ctx, 120);
+                    set_hover_guard_ms(ctx, 250);
                 }
             });
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1872,9 +1908,20 @@ unsafe extern "system" fn wnd_proc(
                     let data = cc.clone();
                     drop(cc);
                     if data.brightness_supported {
-                        ctx.last_brightness = Some(data.brightness);
+                        ctx.last_brightness =
+                            system::read_laptop_brightness().or(Some(data.brightness));
                     }
                     ctx.ui.on_control_center_update(data);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_AUDIO_SESSIONS => {
+            with_ctx(|ctx| {
+                if let Ok(sess) = ctx.audio_sessions_latest.lock() {
+                    let list = sess.clone();
+                    drop(sess);
+                    ctx.ui.on_audio_sessions_update(list);
                 }
             });
             LRESULT(0)
@@ -2021,7 +2068,15 @@ unsafe extern "system" fn wnd_proc(
                         if ctx.last_brightness != Some(b) {
                             let had_prev = ctx.last_brightness.is_some();
                             ctx.last_brightness = Some(b);
-                            if had_prev {
+                            let suppressed = ctx
+                                .suppress_brightness_hud_until
+                                .map(|t| Instant::now() < t)
+                                .unwrap_or(false);
+                            if had_prev
+                                && !suppressed
+                                && !ctx.ui.expanded
+                                && !ctx.ui.is_brightness_slider_active()
+                            {
                                 ctx.ui.on_system_hud(SystemHudKind::Brightness(b));
                             }
                         }
@@ -2037,11 +2092,11 @@ unsafe extern "system" fn wnd_proc(
                         let moved = evaluate_hover_from_cursor(ctx, ctrl_changed);
                         if moved {
                             set_hover_guard_ms(ctx, 16);
-                        } else if ctx.hover_guard_ms != 120 {
-                            set_hover_guard_ms(ctx, 120);
+                        } else if ctx.hover_guard_ms != 250 {
+                            set_hover_guard_ms(ctx, 250);
                         }
-                    } else if ctx.hover_guard_ms != 120 {
-                        set_hover_guard_ms(ctx, 120);
+                    } else if ctx.hover_guard_ms != 250 {
+                        set_hover_guard_ms(ctx, 250);
                     }
                 }
             });
@@ -2268,6 +2323,7 @@ unsafe extern "system" fn wnd_proc(
             });
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_CLOSE => LRESULT(0),
         WM_DESTROY => {
             set_window_owner(hwnd, HWND::default());
             PostQuitMessage(0);
@@ -2521,12 +2577,15 @@ pub fn run() {
             sys_ctrl,
             volume_latest,
             audio_devices_latest,
+            audio_sessions_latest: Arc::new(Mutex::new(Vec::new())),
+            mixer_tx: None,
             spectrum,
             caps_lock_on: init_caps,
             num_lock_on: init_num,
             ctrl_held: false,
             has_laptop_lcd: init_brightness.is_some(),
             last_brightness: init_brightness,
+            suppress_brightness_hud_until: None,
             brightness_timer_on: false,
             last_device_hud_at: Instant::now() - std::time::Duration::from_secs(5),
             prev_bt_names: Vec::new(),

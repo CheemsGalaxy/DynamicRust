@@ -113,7 +113,6 @@ pub fn start(on_state_change: Arc<dyn Fn() + Send + Sync>) {
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new()
             .name("browser-bridge".to_string())
-            .stack_size(256 * 1024)
             .spawn(move || run_server(on_state_change));
     });
 }
@@ -392,7 +391,6 @@ fn run_server(on_state_change: Arc<dyn Fn() + Send + Sync>) {
         let cb = on_state_change.clone();
         if std::thread::Builder::new()
             .name("bridge-req".to_string())
-            .stack_size(128 * 1024)
             .spawn(move || {
                 let _guard = ConnGuard;
                 handle_client(stream, cb);

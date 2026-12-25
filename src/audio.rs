@@ -5,20 +5,26 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::core::{implement, IUnknown, Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioCaptureClient,
-    IAudioClient, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIO_VOLUME_NOTIFICATION_DATA,
-    DEVICE_STATE, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
+    eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive,
+    AudioSessionStateExpired, EDataFlow, ERole, IAudioCaptureClient, IAudioClient,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceCollection,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED, STGM_READ,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -60,6 +66,16 @@ pub struct AudioDevice {
     pub is_default: bool,
     pub is_headphone: bool,
     pub is_bluetooth: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioSessionInfo {
+    pub id: String,
+    pub name: String,
+    pub volume: u8,
+    pub muted: bool,
+    pub is_system: bool,
+    pub active: bool,
 }
 
 #[repr(C)]
@@ -430,7 +446,6 @@ pub fn start_volume_monitor(
 ) {
     let _ = std::thread::Builder::new()
         .name("audio-core".to_string())
-        .stack_size(256 * 1024)
         .spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -559,7 +574,6 @@ impl AudioSpectrum {
         let active_bg = active.clone();
         let _ = std::thread::Builder::new()
             .name("audio-fft".to_string())
-            .stack_size(256 * 1024)
             .spawn(move || run_wasapi_loopback_fft(bands_bg, active_bg, wake_rx));
 
         Self {
@@ -1003,7 +1017,6 @@ pub fn play_focus_complete_chime() {
     }
     let _ = std::thread::Builder::new()
         .name("focus-chime".to_string())
-        .stack_size(256 * 1024)
         .spawn(|| {
             #[link(name = "winmm")]
             extern "system" {
@@ -1022,6 +1035,319 @@ pub fn play_focus_complete_chime() {
             }
             FOCUS_CHIME_PLAYING.store(false, std::sync::atomic::Ordering::Release);
         });
+}
+
+fn friendly_session_name(raw: &str) -> String {
+    let base = raw.rsplit(['\\', '/']).next().unwrap_or(raw).trim();
+    let mut stem = base;
+    loop {
+        let mut stripped = false;
+        for ext in [b".exe" as &[u8], b".old", b".tmp"] {
+            if stem.len() > ext.len()
+                && stem.as_bytes()[stem.len() - ext.len()..].eq_ignore_ascii_case(ext)
+            {
+                stem = &stem[..stem.len() - ext.len()];
+                stripped = true;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    match stem.to_ascii_lowercase().as_str() {
+        "chrome" => "Chrome".to_string(),
+        "msedge" => "Edge".to_string(),
+        "firefox" => "Firefox".to_string(),
+        "brave" => "Brave".to_string(),
+        "opera" => "Opera".to_string(),
+        "vivaldi" => "Vivaldi".to_string(),
+        "zen" => "Zen".to_string(),
+        "arc" => "Arc".to_string(),
+        "browser" => "Cốc Cốc".to_string(),
+        "spotify" => "Spotify".to_string(),
+        "discord" => "Discord".to_string(),
+        "telegram" => "Telegram".to_string(),
+        "zalo" => "Zalo".to_string(),
+        "vlc" => "VLC".to_string(),
+        "steam" | "steamwebhelper" => "Steam".to_string(),
+        _ => {
+            let cleaned = stem.replace(['-', '_'], " ");
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
+                return "App".to_string();
+            }
+            if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+                let mut chars = trimmed.chars();
+                match chars.next() {
+                    Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+                    None => "App".to_string(),
+                }
+            } else {
+                trimmed.to_string()
+            }
+        }
+    }
+}
+
+unsafe fn query_process_exe_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_WIN32,
+        PWSTR(buf.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok();
+    let _ = CloseHandle(handle);
+    if !ok || len == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    path.rsplit(['\\', '/']).next().map(str::to_string)
+}
+
+unsafe fn resolve_session_identity(ctrl2: &IAudioSessionControl2) -> Option<(String, String, bool)> {
+    if ctrl2.IsSystemSoundsSession().is_ok() && ctrl2.IsSystemSoundsSession().0 == 0 {
+        return Some(("system".to_string(), "System Sounds".to_string(), true));
+    }
+    let pid = ctrl2.GetProcessId().unwrap_or(0);
+    // hide rustamic's own session from its volume mixer
+    if pid == GetCurrentProcessId() {
+        return None;
+    }
+    if let Some(exe) = query_process_exe_name(pid) {
+        let name = friendly_session_name(&exe);
+        return Some((name.to_ascii_lowercase(), name, false));
+    }
+    if let Ok(disp) = ctrl2.GetDisplayName() {
+        let s = disp.to_string().unwrap_or_default();
+        if !disp.0.is_null() {
+            CoTaskMemFree(Some(disp.0 as *const c_void));
+        }
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('@') {
+            let name = friendly_session_name(trimmed);
+            return Some((name.to_ascii_lowercase(), name, false));
+        }
+    }
+    None
+}
+
+fn with_render_session_manager<F, R>(f: F) -> Option<R>
+where
+    F: FnOnce(&IAudioSessionManager2) -> Option<R>,
+{
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let res = (|| {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+            let mgr: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
+            f(&mgr)
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+pub fn list_audio_sessions() -> Vec<AudioSessionInfo> {
+    with_render_session_manager(|mgr| unsafe {
+        let enumerator = mgr.GetSessionEnumerator().ok()?;
+        let count = enumerator.GetCount().unwrap_or(0);
+        let mut sessions: Vec<AudioSessionInfo> = Vec::with_capacity(count.max(0) as usize);
+        for i in 0..count {
+            let Ok(ctrl) = enumerator.GetSession(i) else {
+                continue;
+            };
+            let state = ctrl.GetState().ok();
+            if state == Some(AudioSessionStateExpired) {
+                continue;
+            }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let Ok(vol_iface) = ctrl.cast::<ISimpleAudioVolume>() else {
+                continue;
+            };
+            let Some((id, name, is_system)) = resolve_session_identity(&ctrl2) else {
+                continue;
+            };
+            let vol = (vol_iface.GetMasterVolume().unwrap_or(1.0).clamp(0.0, 1.0) * 100.0).round()
+                as u8;
+            let muted = vol_iface.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let active = state == Some(AudioSessionStateActive);
+
+            // merge multi-process sessions (e.g. chrome/firefox tabs) into one row
+            if let Some(existing) = sessions.iter_mut().find(|s| s.id == id) {
+                if active && !existing.active {
+                    existing.active = true;
+                    existing.volume = vol;
+                    existing.muted = muted;
+                }
+            } else {
+                sessions.push(AudioSessionInfo {
+                    id,
+                    name,
+                    volume: vol,
+                    muted,
+                    is_system,
+                    active,
+                });
+            }
+        }
+        sessions.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then_with(|| a.is_system.cmp(&b.is_system))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+        Some(sessions)
+    })
+    .unwrap_or_default()
+}
+
+pub fn set_session_volume(session_id: &str, level: u8) -> bool {
+    let scalar = level.min(100) as f32 / 100.0;
+    with_render_session_manager(|mgr| unsafe {
+        let enumerator = mgr.GetSessionEnumerator().ok()?;
+        let count = enumerator.GetCount().unwrap_or(0);
+        let mut applied = false;
+        for i in 0..count {
+            let Ok(ctrl) = enumerator.GetSession(i) else {
+                continue;
+            };
+            if ctrl.GetState().ok() == Some(AudioSessionStateExpired) {
+                continue;
+            }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let Some((id, _, _)) = resolve_session_identity(&ctrl2) else {
+                continue;
+            };
+            if id == session_id {
+                if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                    if vol.SetMasterVolume(scalar, &APP_AUDIO_CTX_GUID).is_ok() {
+                        applied = true;
+                    }
+                }
+            }
+        }
+        Some(applied)
+    })
+    .unwrap_or(false)
+}
+
+pub fn set_session_mute(session_id: &str, muted: bool) -> bool {
+    with_render_session_manager(|mgr| unsafe {
+        let enumerator = mgr.GetSessionEnumerator().ok()?;
+        let count = enumerator.GetCount().unwrap_or(0);
+        let mut applied = false;
+        for i in 0..count {
+            let Ok(ctrl) = enumerator.GetSession(i) else {
+                continue;
+            };
+            if ctrl.GetState().ok() == Some(AudioSessionStateExpired) {
+                continue;
+            }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let Some((id, _, _)) = resolve_session_identity(&ctrl2) else {
+                continue;
+            };
+            if id == session_id {
+                if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                    if vol
+                        .SetMute(BOOL(muted as i32), &APP_AUDIO_CTX_GUID)
+                        .is_ok()
+                    {
+                        applied = true;
+                    }
+                }
+            }
+        }
+        Some(applied)
+    })
+    .unwrap_or(false)
+}
+
+pub enum MixerCmd {
+    Refresh,
+    SetVolume { id: String, volume: u8 },
+    SetMute { id: String, muted: bool },
+}
+
+/// lazily spawns one coalescing worker thread so rapid slider drags never spawn thread storms
+pub fn start_mixer_worker(
+    hwnd_raw: isize,
+    msg_id: u32,
+    latest: Arc<Mutex<Vec<AudioSessionInfo>>>,
+) -> Sender<MixerCmd> {
+    let (tx, rx) = mpsc::channel::<MixerCmd>();
+    let _ = std::thread::Builder::new()
+        .name("audio-mixer".to_string())
+        .spawn(move || {
+            use std::collections::VecDeque;
+            let mut pending: VecDeque<MixerCmd> = VecDeque::new();
+            loop {
+                let first = match pending.pop_front() {
+                    Some(c) => c,
+                    None => match rx.recv() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    },
+                };
+                let mut do_refresh = false;
+                let mut vol_updates: Vec<(String, u8)> = Vec::new();
+                let mut mute_updates: Vec<(String, bool)> = Vec::new();
+                let mut push = |cmd: MixerCmd| match cmd {
+                    MixerCmd::Refresh => do_refresh = true,
+                    MixerCmd::SetVolume { id, volume } => {
+                        if let Some(e) = vol_updates.iter_mut().find(|(k, _)| *k == id) {
+                            e.1 = volume;
+                        } else {
+                            vol_updates.push((id, volume));
+                        }
+                    }
+                    MixerCmd::SetMute { id, muted } => {
+                        if let Some(e) = mute_updates.iter_mut().find(|(k, _)| *k == id) {
+                            e.1 = muted;
+                        } else {
+                            mute_updates.push((id, muted));
+                        }
+                    }
+                };
+                push(first);
+                while let Ok(next) = rx.try_recv() {
+                    push(next);
+                }
+                for (id, muted) in mute_updates {
+                    let _ = set_session_mute(&id, muted);
+                }
+                for (id, volume) in vol_updates {
+                    let _ = set_session_volume(&id, volume);
+                }
+                if do_refresh {
+                    let sessions = list_audio_sessions();
+                    if let Ok(mut g) = latest.lock() {
+                        *g = sessions;
+                    }
+                    unsafe {
+                        let _ = PostMessageW(HWND(hwnd_raw as *mut _), msg_id, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        });
+    tx
 }
 
 #[cfg(test)]
@@ -1059,5 +1385,12 @@ mod tests {
         assert_eq!(&wav[8..16], b"WAVEfmt ");
         assert_eq!(&wav[36..40], b"data");
         assert!(wav.len() > 44 + 22_050 * 2 * 4);
+    }
+
+    #[test]
+    fn friendly_session_name_strips_exe_and_old_suffixes() {
+        assert_eq!(friendly_session_name("Rustcord.old"), "Rustcord");
+        assert_eq!(friendly_session_name("firefox.exe"), "Firefox");
+        assert_eq!(friendly_session_name("my-app.exe.tmp"), "My app");
     }
 }

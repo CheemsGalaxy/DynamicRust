@@ -194,6 +194,7 @@ struct CapsuleBrushCache {
     key: CapsuleStopKey,
     base: Option<ID2D1LinearGradientBrush>,
     scrim: Option<ID2D1LinearGradientBrush>,
+    amb_glow: Option<ID2D1RadialGradientBrush>,
     sheen: Option<ID2D1RadialGradientBrush>,
     caustic: Option<ID2D1RadialGradientBrush>,
     cap_fresnel: Option<ID2D1RadialGradientBrush>,
@@ -1220,6 +1221,12 @@ impl NativeRenderer {
             D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::u8(8, 12, 22, scrim_top).to_d2d() },
             D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::u8(6, 10, 18, scrim_bot).to_d2d() },
         ]);
+        let amb_glow = art_tint.and_then(|tint| {
+            self.make_radial_brush(&[
+                D2D1_GRADIENT_STOP { position: 0.0, color: tint.with_alpha(0.24).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 1.0, color: tint.with_alpha(0.0).to_d2d() },
+            ])
+        });
 
         let (sheen, caustic, cap_fresnel, inner_bevel, rim) = if spec > 0.02 {
             let sheen_mid = if let Some(w) = wt_rgb {
@@ -1306,6 +1313,7 @@ impl NativeRenderer {
             key,
             base,
             scrim,
+            amb_glow,
             sheen,
             caustic,
             cap_fresnel,
@@ -1435,18 +1443,11 @@ impl NativeRenderer {
                             scrim.SetEndPoint(D2D_POINT_2F { x, y: y + h });
                             self.dc.FillRoundedRectangle(&rr, scrim);
                         }
-                    } else {
-                        let tint = art.tint;
-                        let amb_stops = [
-                            D2D1_GRADIENT_STOP { position: 0.0, color: tint.with_alpha(0.24).to_d2d() },
-                            D2D1_GRADIENT_STOP { position: 1.0, color: tint.with_alpha(0.0).to_d2d() },
-                        ];
-                        if let Some(brush) = self.make_radial_brush(&amb_stops) {
-                            brush.SetCenter(D2D_POINT_2F { x: x + w * 0.22, y: y + h * 0.38 });
-                            brush.SetRadiusX(w * 0.65);
-                            brush.SetRadiusY(h * 0.85);
-                            self.dc.FillRoundedRectangle(&rr, &brush);
-                        }
+                    } else if let Some(ref brush) = cache.amb_glow {
+                        brush.SetCenter(D2D_POINT_2F { x: x + w * 0.22, y: y + h * 0.38 });
+                        brush.SetRadiusX(w * 0.65);
+                        brush.SetRadiusY(h * 0.85);
+                        self.dc.FillRoundedRectangle(&rr, brush);
                     }
                 }
             }

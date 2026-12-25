@@ -749,7 +749,6 @@ pub fn activate_notification_target(target_hwnd: isize, app_match_hint: &str) {
     let hint = app_match_hint.to_string();
     let _ = std::thread::Builder::new()
         .name("notif-activate".to_string())
-        .stack_size(256 * 1024)
         .spawn(move || unsafe {
             let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             let primary_hint = hint.split('|').next().unwrap_or(&hint).trim().to_string();
@@ -1405,7 +1404,6 @@ pub fn activate_media_target(
 
     let _ = std::thread::Builder::new()
         .name("media-activate".to_string())
-        .stack_size(256 * 1024)
         .spawn(move || unsafe {
             let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             let title_lower = full_title.to_lowercase();
@@ -1846,7 +1844,6 @@ pub fn start_notification_service(
 
     let _ = std::thread::Builder::new()
         .name("notif-svc".to_string())
-        .stack_size(256 * 1024)
         .spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);

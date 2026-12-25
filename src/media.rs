@@ -1504,7 +1504,6 @@ fn spawn_media_thread(
 ) {
     let _ = std::thread::Builder::new()
         .name("media-smtc".to_string())
-        .stack_size(256 * 1024)
         .spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1596,7 +1595,6 @@ fn spawn_media_thread(
                                 let tx_done = tx_events.clone();
                                 let _ = std::thread::Builder::new()
                                     .name("spotify-like-toggle".to_string())
-                                    .stack_size(256 * 1024)
                                     .spawn(move || {
                                         let (tid, now_liked) =
                                             if let (Some(id), Some(cur)) = (cached_tid, cur_liked) {
@@ -2205,7 +2203,6 @@ fn spawn_media_thread(
                                                 let tx_done = tx_events.clone();
                                                 let _ = std::thread::Builder::new()
                                                     .name("spotify-like-sync".to_string())
-                                                    .stack_size(256 * 1024)
                                                     .spawn(move || {
                                                         std::thread::sleep(Duration::from_millis(250));
                                                         let res = crate::spotify_auth::fetch_current_track_liked(&cid)

@@ -28,6 +28,32 @@ pub struct AudioDevice {
     pub is_bluetooth: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct AudioSessionInfo {
+    pub id: String,
+    pub name: String,
+    pub volume: u8,
+    pub muted: bool,
+    pub is_system: bool,
+    pub active: bool,
+}
+
+#[allow(dead_code)]
+pub fn list_audio_sessions() -> Vec<AudioSessionInfo> {
+    Vec::new()
+}
+
+#[allow(dead_code)]
+pub fn set_session_volume(_session_id: &str, _level: u8) -> bool {
+    false
+}
+
+#[allow(dead_code)]
+pub fn set_session_mute(_session_id: &str, _muted: bool) -> bool {
+    false
+}
+
 #[allow(dead_code)]
 pub struct AudioSpectrum;
 

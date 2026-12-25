@@ -424,7 +424,6 @@ pub fn start_oauth_login(
     }
     let _ = std::thread::Builder::new()
         .name("spotify-oauth".to_string())
-        .stack_size(256 * 1024)
         .spawn(move || {
             let res = (|| -> Result<(), String> {
                 let listener = TcpListener::bind(REDIRECT_BIND).map_err(|e| e.to_string())?;
